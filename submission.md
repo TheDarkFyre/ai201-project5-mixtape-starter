@@ -282,3 +282,56 @@ before).
 `add_to_playlist` and read them side by side to spot the missing step, then
 to run scratch scripts verifying the notify/no-self-notify/re-rate-notifies
 behavior, since neither function has an existing test file to check against.
+
+### Issue #5 — The last song in a playlist never shows up
+
+**How I reproduced it:** Ran `pytest tests/test_playlists.py -v` before
+touching any code. A 5-song playlist fixture (`seed_playlist`, positions
+1–5) failed both `test_playlist_returns_all_songs` (expected 5 songs, got
+4) and `test_playlist_returns_songs_in_order` (expected `["Track 1", ...,
+"Track 5"]`, got the same list minus `"Track 5"`). `test_empty_playlist_
+returns_empty_list` passed, so the bug wasn't a crash on empty input —
+specifically the last element of a non-empty, correctly-ordered result was
+missing.
+
+**How I found the root cause:** Followed the call chain from
+`routes/playlists.py::get_songs` into `services/playlist_service
+.get_playlist_songs`. The query itself builds `songs` by joining `Song` to
+`playlist_entries` and ordering by `asc(playlist_entries.c.position)` —
+I confirmed by inspection that this produces the songs in the correct
+1..N position order (borne out by the fact that `test_playlist_returns_
+songs_in_order`'s failure was "missing the last item," not "wrong order").
+The very next line was `return [song.to_dict() for song in songs[:-1]]`.
+`songs[:-1]` slices off the last element of whatever list precedes it —
+that stood out immediately as the cause once I looked at the line, since
+the query above it already returns exactly the songs that should be
+returned, in the right order, with no reason to drop anything. The
+function's own docstring note — "This function returns all songs in the
+playlist." — directly contradicts what `[:-1]` does, which confirmed this
+was the defect rather than intentional truncation.
+
+**The root cause:** In `get_playlist_songs` (`services/playlist_service
+.py`), the return statement applies a `[:-1]` slice to the already-correct,
+position-ordered `songs` list before converting to dicts. This
+unconditionally drops the last song in the playlist from the response,
+regardless of playlist size (as long as it's non-empty) — there is no
+condition tying this slice to any real requirement; it just discards the
+final row of the result set every time.
+
+**Your fix and side-effect check:** Removed the `[:-1]` slice so the
+function returns `[song.to_dict() for song in songs]` — all songs the
+query already selected, in position order. Verified both sides of the
+boundary: a single-song playlist (position 1 only) now returns that one
+song instead of an empty list (previously `[:-1]` on a 1-element list
+zeroed it out entirely), and the 5-song fixture returns all 5 in order.
+Also re-checked `test_empty_playlist_returns_empty_list`, which is
+unaffected since `[]` sliced or not is still `[]`. Ran the full `pytest
+tests/` suite: all 13 tests pass, including every previously-passing test
+in `test_streaks.py` and `test_search.py`, confirming no regressions.
+
+**AI usage note:** Used Claude (Claude Code) to run the existing playlist
+tests to confirm the exact symptom (last item missing, not wrong order or
+a crash), and to write a scratch script isolating the single-song boundary
+case, which the existing test fixtures didn't cover but which was the
+sharpest way to confirm `[:-1]` — not an off-by-one in the position
+ordering — was the actual defect.
