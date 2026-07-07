@@ -1,5 +1,59 @@
 # Mixtape — Codebase Map
 
+## AI Usage
+
+I used Claude Code throughout this project, mainly for navigation, tracing,
+and verification rather than for generating fixes from a description of the
+symptom.
+
+**Codebase orientation:** Had it read every file (`app.py`, `models.py`,
+`routes/*.py`, `services/*.py`, `tests/*.py`, `seed_data.py`) and summarize
+each one's responsibility, then trace the full data flow for rating a song
+and contrast it against the sibling `add_to_playlist` flow — that side-by-side
+comparison is what the codebase map above is built on.
+
+**Reproducing bugs before touching code:** For each issue, had it isolate the
+relevant service function in a scratch Python script (no HTTP layer,
+controlled `User`/`Song`/`ListeningEvent` fixtures) and run it to confirm or
+fail to confirm the reported symptom, per the assignment's reproduce-first
+requirement. For `streak_service.py` and `playlist_service.py` this meant
+running the existing `pytest` suite and reading the failure output; for
+`feed_service.py` and `notification_service.py`, which have no test files,
+it meant writing one-off scripts.
+
+**Root-causing:** Once a function looked suspicious, had it trace the exact
+values involved — e.g. confirming `datetime.weekday()` returns 6 for Sunday
+in a scratch check, or diffing `rate_song` against `add_to_playlist` line by
+line to see that one calls `create_notification` and the other doesn't —
+instead of accepting "there's a bug in X" as the final answer.
+
+**Where I had to verify rather than trust the first pass:**
+- Issue #3 (search duplicates), as described in the README, does not
+  reproduce in this environment. The AI's first instinct could easily have
+  been to accept the report and add `.distinct()` to `search_service.py`.
+  Instead it ran the raw SQL join directly and compared its row count (3, as
+  the README's own scenario predicts) against the ORM query's result count
+  (1), and re-ran the existing `test_search.py` suite unmodified — all 5
+  tests already pass. The actual cause is that SQLAlchemy 2.0's legacy
+  `Query.all()` auto-deduplicates full-entity results by primary key before
+  they reach the service, which the join-based query written for this
+  assignment doesn't defend against but also doesn't currently need to. I
+  chose not to "fix" a bug that isn't present rather than have the AI paper
+  over the discrepancy.
+- Issue #2's replacement threshold (30 minutes, down from 24 hours) isn't
+  backed by a test or an explicit spec — `feed_service.py` has no test file.
+  It was inferred indirectly from `seed_data.py`'s own comments about which
+  listening events should and shouldn't appear "after fix," then confirmed
+  by testing both sides of the new boundary. This is a reasonable judgment
+  call, not a value proven correct by a spec, and would be worth
+  double-checking against the actual Project 5 brief.
+- Process discipline: the assignment requires finishing one bug fully
+  (reproduce → fix → verify side effects → write its RCA entry → commit)
+  before starting the next. On the first pass, the AI edited all four target
+  files in one batch before any RCA entry was written — I caught this before
+  anything was committed and had it redo the work one bug at a time in the
+  required order.
+
 ## Main files and what each does
 
 - **`app.py`** — Flask application factory (`create_app`). Initializes the single
@@ -335,3 +389,28 @@ a crash), and to write a scratch script isolating the single-song boundary
 case, which the existing test fixtures didn't cover but which was the
 sharpest way to confirm `[:-1]` — not an off-by-one in the position
 ordering — was the actual defect.
+
+### Issue #3 — Investigated, not fixed (search duplicates)
+
+I attempted to reproduce this one first, following the checklist's
+guidance to think through what state the app needs to be in to hit the
+code path ("Issue #3: inconsistent duplicates"). Seeded a song with three
+tags — the exact scenario `test_search.py`'s `song_multi_tags` fixture and
+`seed_data.py`'s "Songs with 3+ tags" comment both call out as the trigger
+— and called `search_songs` directly. The song appeared exactly once, not
+three times, and all 5 existing `test_search.py` tests pass unmodified.
+
+I confirmed this wasn't a fluke in my test setup by running the raw SQL
+join `search_service.py` builds (`Song` outer-joined to `song_tags`)
+directly against the database: it does produce 3 rows for a 3-tag song, as
+the reported bug describes. But when that same join is run through
+SQLAlchemy's ORM `Query.all()` (as `search_service.search_songs` does),
+the result already comes back as a single `Song` entity — SQLAlchemy 2.0's
+legacy `Query` API deduplicates full-entity results by primary key before
+handing them to the caller. So the join in `search_service.py` is
+redundant (it doesn't need to defend against duplicates it never produces
+in this dependency version), but it isn't currently causing the reported
+symptom, so there's nothing to root-cause or fix. Per the checklist's
+instruction to try a different bug if a genuine reproduction attempt
+fails, I set this one aside in favor of Issues #1, #2, #4, and #5, all of
+which reproduced.
