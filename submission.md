@@ -176,3 +176,58 @@ regressed.
 Sunday=6 return value in a scratch script before touching the code — i.e.
 AI was used to verify the diagnosis by executing it, not to guess the bug
 from a description.
+
+### Issue #2 — Friends Listening Now shows people from yesterday
+
+**How I reproduced it:** There's no existing test file for `feed_service.py`,
+so I isolated `get_friends_listening_now` in a scratch script: created a
+user with one friend, gave the friend a single `ListeningEvent` timestamped
+2 hours in the past, and called the function directly. It returned that
+friend as currently listening. `seed_data.py` has a comment on its own
+"older events" block — timestamped `2 + i*8` hours ago — saying they
+"should NOT appear in 'listening now' after fix," which told me events just
+a couple hours old are the actual reported condition, not multi-day-old
+events.
+
+**How I found the root cause:** Started at `routes/feed.py::listening_now`,
+which calls straight into `feed_service.get_friends_listening_now` with no
+other logic in between. In that function, the only filter applied to
+`ListeningEvent` rows is `listened_at >= cutoff`, where
+`cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD` and
+`RECENT_THRESHOLD = timedelta(hours=24)` is a module-level constant. The
+dedup-by-most-recent-event logic below it is correct (verified separately:
+ordering by `desc(listened_at)` and keeping the first occurrence per
+`user_id` does pick the single latest event per friend). Once I confirmed
+the dedup wasn't the problem, the only remaining candidate was the window
+itself — a 24-hour rolling window is simply too wide for a feature named
+"listening now," which is corroborated by the seed data's own comment
+describing the expected post-fix behavior for 2+ hour-old events.
+
+**The root cause:** `RECENT_THRESHOLD` in `services/feed_service.py` was set
+to `timedelta(hours=24)`. Any friend who listened to anything up to a full
+day ago passes the `listened_at >= cutoff` filter and is reported as
+"listening now," even though — by the time the feed is viewed — that
+listen may have happened the previous evening (i.e. "yesterday" from the
+viewer's perspective). The window's size, not the filter logic or the
+dedup logic, was the defect: a 24-hour lookback is appropriate for an
+activity feed, not for a "who's listening right now" indicator.
+
+**Your fix and side-effect check:** Changed `RECENT_THRESHOLD` from
+`timedelta(hours=24)` to `timedelta(minutes=30)`. I verified both sides of
+the boundary directly: a friend who listened 10 minutes ago and one who
+listened 29 minutes ago both still appear (`get_friends_listening_now`
+returns them), while a friend who listened 2 hours ago is now correctly
+excluded. I also checked `get_activity_feed`, which lives in the same file
+and is used by the general activity feed route — it does not reference
+`RECENT_THRESHOLD` at all (it only applies a `LIMIT`), so it's unaffected
+by this change, and its result count (3 events, unfiltered by recency) was
+unchanged before and after the fix. Ran the full `pytest tests/` suite
+afterward — no regressions (the only failures are the still-open playlist
+bug).
+
+**AI usage note:** Used Claude (Claude Code) to isolate
+`get_friends_listening_now` in a scratch script (no HTTP layer) with
+controlled `ListeningEvent` timestamps on both sides of the old 24-hour
+window and the new 30-minute window, and to read `seed_data.py`'s own
+inline comments as evidence for what the "after fix" behavior was meant to
+be, since this service has no dedicated test file to fall back on.
