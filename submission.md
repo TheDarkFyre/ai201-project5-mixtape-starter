@@ -231,3 +231,54 @@ controlled `ListeningEvent` timestamps on both sides of the old 24-hour
 window and the new 30-minute window, and to read `seed_data.py`'s own
 inline comments as evidence for what the "after fix" behavior was meant to
 be, since this service has no dedicated test file to fall back on.
+
+### Issue #4 — Notified on playlist add, but not on rating
+
+**How I reproduced it:** No dedicated test file exists for
+`notification_service.py`, so I isolated it in a scratch script: created a
+sharer and a separate rater, had the rater call `rate_song(rater.id,
+song.id, 5)`, then checked `get_notifications(sharer.id)`. It returned an
+empty list — the sharer got no notification that their song had been
+rated, confirming the reported behavior.
+
+**How I found the root cause:** Started from the route layer per the
+README's suggested call chain (`POST /songs/<id>/rate` → `routes/songs.py`
+→ `notification_service.rate_song`) and read `rate_song` top to bottom
+alongside its neighbor in the same file, `add_to_playlist`, since both are
+described as "mutate state, then notify the original sharer" flows.
+`add_to_playlist` ends with an explicit `if song.shared_by !=
+added_by_user_id: create_notification(...)` block after its `db.session
+.commit()`. `rate_song` performs the equivalent mutation (create-or-update
+the `Rating`, then `db.session.commit()`) but the function simply `return
+rating`s immediately after — there is no call to `create_notification`
+anywhere in `rate_song`. Reading the two functions side by side made it
+unambiguous: this isn't a logic error in a condition, it's a missing step
+that exists in the sibling function but was never added here.
+
+**The root cause:** `rate_song` in `services/notification_service.py` never
+calls `create_notification`. It persists the `Rating` correctly but has no
+code path that informs `song.shared_by` that their song was rated, unlike
+`add_to_playlist`, which does notify the sharer after its own mutation.
+The feature was simply never implemented for the rating flow.
+
+**Your fix and side-effect check:** Added a block after the existing
+`db.session.commit()` in `rate_song`, mirroring `add_to_playlist`'s
+pattern: if `song.shared_by != user_id` (so a user rating their own shared
+song doesn't notify themselves), call `create_notification(user_id=song
+.shared_by, notification_type="song_rated", body=...)` with a message
+naming the rater, the song, and the score. Verified with a scratch script:
+(1) a friend rating the song produces exactly one notification for the
+sharer with the expected body text, (2) the sharer rating their own song
+produces no additional notification, (3) the friend re-rating the same
+song (the `existing` branch in `rate_song`) still fires a notification,
+consistent with `add_to_playlist` also notifying on every call. I diffed
+`notification_service.py` to confirm the change is fully contained inside
+`rate_song` and doesn't touch `add_to_playlist`, `create_notification`, or
+`get_notifications`/`mark_as_read`, then ran the full `pytest tests/` suite
+— no regressions (same two pre-existing, still-open playlist failures as
+before).
+
+**AI usage note:** Used Claude (Claude Code) to isolate `rate_song` and
+`add_to_playlist` and read them side by side to spot the missing step, then
+to run scratch scripts verifying the notify/no-self-notify/re-rate-notifies
+behavior, since neither function has an existing test file to check against.
