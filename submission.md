@@ -114,3 +114,65 @@ implemented in one of the two functions.
 - **Timestamps are stored as UTC via `datetime.now(timezone.utc)`**
   consistently across models, which matters for any service (streaks, feed
   recency) that compares "now" against a stored timestamp.
+
+## Bug Fixes
+
+### Issue #1 — My listening streak keeps resetting
+
+**How I reproduced it:** Ran the existing test suite (`pytest tests/test_streaks.py -v`)
+before changing any code. `test_streak_increments_on_sunday` failed: listen on
+Saturday (streak → 1), then listen on Sunday, the very next calendar day
+(`days_since_last == 1`). Expected the streak to increment to 2; it stayed at
+1. The other four streak tests (new user, consecutive weekday, same-day
+no-op, skipped-day reset) all passed, which narrowed the bug to something
+that only triggers when the *current* day is a Sunday, not to the general
+increment/reset logic.
+
+**How I found the root cause:** Opened `services/streak_service.py` and read
+`update_listening_streak` top to bottom, per the day count it computes:
+`days_since_last = (today - last_date).days`. The branch for the
+consecutive-day case read:
+
+```python
+elif days_since_last == 1 and today.weekday() != 6:
+    user.listening_streak += 1
+else:
+    user.listening_streak = 1
+```
+
+The `and today.weekday() != 6` clause is checking a property of *today*
+(the day the user is listening on now), not the day being transitioned from
+or any day-of-week relationship between `last_date` and `today`. That made it
+immediately suspicious: nothing in the streak rules described in the
+docstring ("increments on consecutive days, resets if a day is skipped")
+mentions the day of week at all. I confirmed `datetime.weekday()` returns `6`
+for Sunday (Monday=0 … Sunday=6) with a quick check in a Python shell, which
+confirmed this branch is specifically false whenever `today` is a Sunday —
+exactly the condition the failing test exercises.
+
+**The root cause:** In `update_listening_streak` (`services/streak_service.py`),
+the consecutive-day branch has an extra, unrelated condition:
+`days_since_last == 1 and today.weekday() != 6`. Whenever a user's
+consecutive-day listen happens to fall on a Sunday, `today.weekday() != 6`
+evaluates to `False`, so the `elif` is skipped and execution falls through to
+`else: user.listening_streak = 1`, resetting the streak instead of
+incrementing it. There is no legitimate rule that says "don't increment on
+Sundays" — this looks like a leftover/copy-paste condition that doesn't
+belong in the day-count comparison at all.
+
+**Your fix and side-effect check:** Removed the `and today.weekday() != 6`
+condition so the branch is just `elif days_since_last == 1:` — the streak
+increments any time the gap since the last listen is exactly one calendar
+day, regardless of which day of the week it is. Ran the full
+`tests/test_streaks.py` suite afterward: all 5 tests pass, including the new
+Saturday→Sunday case, and the previously-passing cases (new user starts at
+1, consecutive weekdays increment, same-day is a no-op, skipping a day
+resets to 1) are unaffected since none of them touch the removed condition.
+Also ran the full `pytest tests/` suite to confirm no other test file
+regressed.
+
+**AI usage note:** Used Claude (Claude Code) to run the test suite, read
+`update_listening_streak` line by line, and confirm `datetime.weekday()`'s
+Sunday=6 return value in a scratch script before touching the code — i.e.
+AI was used to verify the diagnosis by executing it, not to guess the bug
+from a description.
