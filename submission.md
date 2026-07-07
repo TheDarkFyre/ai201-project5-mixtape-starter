@@ -1,0 +1,116 @@
+# Mixtape — Codebase Map
+
+## Main files and what each does
+
+- **`app.py`** — Flask application factory (`create_app`). Initializes the single
+  shared `db` (Flask-SQLAlchemy) instance, sets the database URI (SQLite by
+  default, overridable via `DATABASE_URL`), and registers the four blueprints
+  (`songs`, `playlists`, `users`, `feed`) under their URL prefixes. Calls
+  `db.create_all()` on startup so the schema exists without a separate migration
+  step.
+
+- **`models.py`** — Defines every SQLAlchemy model and the association tables
+  that back the many-to-many relationships:
+  - `User` — has a `listening_streak` counter and `last_listened_at` timestamp
+    (used by the streak feature), plus relationships to songs shared,
+    ratings given, listening events, notifications, and playlists created.
+    `friends` is a self-referential many-to-many through the `friendships`
+    table.
+  - `Song` — title/artist/album/genre plus `shared_by` (the user who posted
+    it). Tags are many-to-many through `song_tags`.
+  - `ListeningEvent` — one row per "user listened to song at time T". This is
+    the raw data both the streak feature and the friends feed are computed
+    from.
+  - `Rating` — one row per (user, song) pair, enforced by a unique constraint
+    so a user can only have one rating per song (re-rating updates it rather
+    than inserting a new row).
+  - `Playlist` — songs are attached through `playlist_entries`, which (unlike
+    a plain many-to-many table) carries extra columns: `position` (explicit
+    ordering, not insertion order) and `added_by`/`added_at` (who added the
+    song and when, needed for the playlist-add notification).
+  - `Notification` — generic `notification_type` + `body` text, tied to the
+    recipient `user_id`.
+
+- **`routes/`** — one blueprint per resource area. Every route does the same
+  three things: pull params from the request, call exactly one service
+  function, and translate the result (or a `ValueError`) into a JSON response
+  with the right status code. No business logic lives here.
+  - `songs.py` — search, get one song, rate a song, record a listen.
+  - `playlists.py` — create a playlist, get its metadata, list its songs, add
+    a song to it.
+  - `users.py` — get a user, get their streak, list/mark-read notifications.
+  - `feed.py` — friends-listening-now, general activity feed.
+
+- **`services/`** — where the actual logic lives, one module per feature:
+  - `streak_service.py` — `record_listening_event` logs a `ListeningEvent`
+    and calls `update_listening_streak`, which compares today's date to
+    `User.last_listened_at` and increments/resets/no-ops the streak.
+  - `feed_service.py` — `get_friends_listening_now` pulls the current user's
+    friend IDs, queries `ListeningEvent` rows for those friends within a
+    recency window, and de-duplicates down to one (most recent) song per
+    friend. `get_activity_feed` is the same friend-scoped query without the
+    recency filter, just a `LIMIT`.
+  - `search_service.py` — `search_songs` does a case-insensitive `LIKE` match
+    against title/artist, joined to `song_tags` so tags can be included in
+    the result.
+  - `notification_service.py` — `create_notification` is the low-level
+    insert; `add_to_playlist` and `rate_song` are the two "feature" entry
+    points that are supposed to call it when something notification-worthy
+    happens. Also owns read/list/mark-read for notifications.
+  - `playlist_service.py` — create a playlist, fetch a playlist's songs in
+    `position` order, fetch playlist metadata, list a user's playlists.
+
+- **`tests/`** — `test_streaks.py`, `test_search.py`, `test_playlists.py` each
+  spin up an in-memory SQLite app via a `pytest` fixture and seed just enough
+  data to exercise one service in isolation (no HTTP layer involved). Note
+  there are no test files for `feed_service.py` or `notification_service.py`.
+
+- **`seed_data.py`** — populates a real (file-based) database with 5 users,
+  friendships, tagged/untagged songs, listening events at various ages, and
+  playlists, so the app is browsable through the actual routes instead of
+  just the unit tests.
+
+## Data flow: a user rates a friend's song
+
+1. Client sends `POST /songs/<song_id>/rate` with `{user_id, score}`.
+2. `routes/songs.py::rate` pulls `user_id`/`score` from the JSON body,
+   validates presence, and calls `notification_service.rate_song(user_id,
+   song_id, score)`.
+3. `rate_song` (in `services/notification_service.py`) validates the score
+   range (1–5), loads the `Song` and the rating `User`, then checks for an
+   existing `Rating` row for that `(user_id, song_id)` pair — if found it
+   updates the score in place, otherwise it inserts a new `Rating`. It
+   commits and returns the `Rating`.
+4. The route serializes `rating.to_dict()` back to the client as `201`.
+
+Contrast with the sibling flow, adding a song to a playlist
+(`add_to_playlist` in the same file): after mutating state, it explicitly
+calls `create_notification(...)` to tell the song's original sharer what
+happened (skipping the case where the sharer acted on their own song).
+`rate_song` mutates state the same way but never reaches a
+`create_notification` call — it returns after the commit. Same file, same
+"mutate then notify the sharer" shape, but the notification half is only
+implemented in one of the two functions.
+
+## Patterns noticed
+
+- **Routes are thin, services own logic.** Every route function is
+  request-parsing + one service call + response formatting. If behavior
+  looks wrong at an endpoint, the fix is almost always in the matching
+  `services/*.py` file, not the route.
+- **Errors surface as `ValueError`.** Services raise plain `ValueError` for
+  not-found/invalid-input cases; routes catch it and turn it into a 4xx JSON
+  response. There's no custom exception hierarchy.
+- **Ordering and "who did what" live in association-table columns, not the
+  child model.** `playlist_entries.position`/`added_by`/`added_at` exist
+  because `Playlist`↔`Song` needed more than a plain many-to-many link;
+  `Rating` and `Notification` are full models instead because they need their
+  own primary key and independent lifecycle (a rating can be updated, a
+  notification can be marked read).
+- **Two features share a "mutate, then maybe notify" shape**
+  (`add_to_playlist` and `rate_song` in `notification_service.py`), which
+  makes them easy to compare directly against each other when one is
+  suspected of being incomplete.
+- **Timestamps are stored as UTC via `datetime.now(timezone.utc)`**
+  consistently across models, which matters for any service (streaks, feed
+  recency) that compares "now" against a stored timestamp.
